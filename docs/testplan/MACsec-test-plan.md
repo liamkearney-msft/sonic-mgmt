@@ -118,16 +118,14 @@ About the detail to set the testbed, please refer the doc: https://github.com/so
 ./run_tests.sh -u -n vms-kvm-t0 -d vlab-01 -c macsec/test_macsec.py -f vtestbed.csv -i veos_vtb -e "--neighbor_type=sonic"
 ```
 
-Fallback cases reuse the selected shared or per-interface profiles and their current bindings.
-Only profiles missing fallback get a temporary dual-CA baseline. Compatible installed profiles can also
-be temporarily bound to initially unbound ports without being deleted. Cleanup restores the original
-bindings and waits for both endpoints of originally protected links to recover.
-If a selected profile also has unmanaged attachments, the test leaves that profile and those ports
-untouched and moves only the affected managed endpoints to one test-owned counterpart per host,
-profile and namespace. Original MACsec feature-enable states are preserved on the DUT and SONiC peers.
+Before running `test_fallback_cak.py`, bind profiles with matching primary and fallback keys on the DUT
+and its peers. The module skips if an affected link is unbound or its profile lacks a fallback key.
+It reuses the installed shared or per-interface profiles without rebinding ports. Rekey cases restore
+the original keys in teardown. Because a key update affects every port using that profile, use an
+isolated testbed with no unrelated links sharing the profiles under test.
 Peer-primary withdrawal cases temporarily select EOS `key retirement immediate` on the tested profile
 and restore its original setting afterward.
-`--per_interface_macsec` is supported. `--macsec_profile all` excludes the static fallback profiles.
+`--macsec_profile` does not install profiles for this module. `--macsec_profile all` excludes the static fallback profiles.
 VS DUT links to EOS require `send_sci=true` in both effective endpoint profiles.
 Existing EOS profiles must expose type-7 keys and explicit cipher/priority settings for restoration.
 SONiC binding snapshots use CONFIG_DB rather than operational SA state; key reads target the selected
@@ -135,13 +133,13 @@ profile in its ASIC namespace. EOS uses the existing
 `show running-config section mac security` response, which can include other profiles, and filters
 the requested profile locally. Raw output is suppressed and CAKs stay within the test process.
 Failure reports omit CAK-bearing locals and argument values, including with `--showlocals`.
-Setup follows reused-profile sharing once and reads each selected profile's settings once per endpoint.
+Setup includes controlled links that share the selected profiles and reads each profile once per host and namespace.
 On LRH/URH, the module derives routed controlled peers from the topology's IPv4 minigraph BGP sessions
 instead of assuming T1/T3 neighbor labels.
 The CLI and live-link cases remain in the same module with their existing selectors and explicit cleanup.
 
 ```
-./run_tests.sh -u -n vms-kvm-t0 -d vlab-01 -c macsec/test_fallback_cak.py -f vtestbed.csv -i veos_vtb -e "--neighbor_type=sonic --macsec_profile=MACSEC_PROFILE_FALLBACK"
+./run_tests.sh -u -n vms-kvm-t0 -d vlab-01 -c macsec/test_fallback_cak.py -f vtestbed.csv -i veos_vtb -e "--neighbor_type=sonic --enable_macsec --macsec_profile=MACSEC_PROFILE_FALLBACK"
 ```
 
 ## Common Configuration

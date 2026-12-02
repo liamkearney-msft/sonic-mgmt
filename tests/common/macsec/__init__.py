@@ -4,7 +4,6 @@ import logging
 import os
 import secrets
 import sys
-from contextlib import ExitStack
 from ipaddress import ip_address, IPv4Address
 
 import natsort
@@ -16,7 +15,6 @@ if sys.version_info.major > 2:
 
 from .macsec_config_helper import enable_macsec_feature
 from .macsec_config_helper import disable_macsec_feature
-from .macsec_config_helper import get_macsec_feature_state
 from .macsec_config_helper import setup_macsec_configuration
 from .macsec_config_helper import cleanup_macsec_configuration
 from .macsec_config_helper import is_macsec_configured
@@ -126,30 +124,7 @@ class MacsecPlugin(object):
         return __stop_macsec_service
 
     @pytest.fixture(scope="module")
-    def macsec_feature(
-            self, request, start_macsec_service, stop_macsec_service,
-            macsec_duthost, macsec_nbrhosts):
-        if request.node.path.name == "test_fallback_cak.py":
-            hosts = {
-                host.hostname: host
-                for host in [macsec_duthost] + [
-                    neighbor["host"]
-                    for neighbor in macsec_nbrhosts.values()]
-                if not isinstance(host, EosHost)
-            }
-            states = [(host, get_macsec_feature_state(host)) for host in hosts.values()]
-            for host, state in states:
-                if state == "always_disabled":
-                    pytest.skip("MACsec is always_disabled on {}".format(host.hostname))
-
-            with ExitStack() as cleanup:
-                for host, state in states:
-                    if state == "disabled":
-                        changed_hosts = enable_macsec_feature(host, {})
-                        cleanup.callback(disable_macsec_feature, host, {}, hosts=changed_hosts)
-                yield
-            return
-
+    def macsec_feature(self, start_macsec_service, stop_macsec_service):
         changed_hosts = start_macsec_service()
         try:
             yield
@@ -289,16 +264,11 @@ class MacsecPlugin(object):
                         dut_port)
 
     @pytest.fixture(scope="module")
-    def macsec_setup(self, request, startup_macsec, shutdown_macsec, macsec_feature, macsec_duthost, macsec_profile,
+    def macsec_setup(self, startup_macsec, shutdown_macsec, macsec_feature, macsec_duthost, macsec_profile,
                      port_profiles, ctrl_links):
         '''
             setup macsec links
         '''
-        if request.node.path.name == "test_fallback_cak.py":
-            # Its fixture owns missing baselines and preserves every existing endpoint binding.
-            yield
-            return
-
         shutdown = False
         if get_macsec_enable_status(macsec_duthost) and get_macsec_profile(macsec_duthost):
 
@@ -324,10 +294,6 @@ class MacsecPlugin(object):
         ``get_macsec_attr`` hits APP_DB before the egress SA row (and ``sak``)
         has been written by wpa_supplicant.
         """
-
-        if request.node.path.name == "test_fallback_cak.py":
-            # This module checks effective per-port profiles and SAs, not one assumed suite profile.
-            return
 
         if get_macsec_enable_status(macsec_duthost) and get_macsec_profile(macsec_duthost):
             try:

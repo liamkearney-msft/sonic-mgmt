@@ -16,8 +16,6 @@ from passlib.hash import cisco_type7
 from tests.common.devices.eos import EosHost
 from tests.common.macsec.macsec_config_helper import (
     delete_macsec_profile,
-    disable_macsec_port,
-    enable_macsec_port,
     generate_macsec_profile,
     get_macsec_port_profile as bound_profile,
     set_macsec_profile,
@@ -122,76 +120,6 @@ def profile_exists(host, name):
             "show macsec {} --profile".format("-n {}".format(ns) if ns else ""), verbose=False)["stdout"].splitlines())
 
 
-def _eos_interface_stanzas(host):
-    """Return all EOS interface stanzas keyed by logical interface name."""
-    result = host.eos_command(
-        commands=["show running-config section ^interface"],
-        module_ignore_errors=True, verbose=False)
-    assert not result.get("failed"), \
-        "Unable to enumerate EOS interface MACsec bindings"
-    output = result["stdout"][0]
-    inverse = {
-        actual: logical
-        for logical, actual in (host.intf_map or {}).items()
-    }
-    stanzas = {}
-    current = None
-    for raw_line in output.splitlines():
-        if raw_line.startswith("interface "):
-            current = inverse.get(
-                raw_line.split(None, 1)[1].strip(),
-                raw_line.split(None, 1)[1].strip())
-            stanzas[current] = []
-        elif current is not None and raw_line.strip() == "!":
-            current = None
-        elif current is not None:
-            stanzas[current].append(raw_line.strip())
-    return stanzas
-
-
-def _profile_attachments(host, port, profile_name):
-    """Enumerate every interface bound to one profile in its actual scope."""
-    if isinstance(host, EosHost):
-        attachments = set()
-        for interface, lines in _eos_interface_stanzas(host).items():
-            profiles = [
-                line.split(None, 3)[3]
-                for line in lines
-                if line.startswith("mac security profile ")
-            ]
-            assert len(profiles) <= 1, \
-                "Multiple MACsec profiles are bound to {} {}".format(
-                    host.hostname, interface)
-            if profiles and profiles[0] == profile_name:
-                attachments.add(interface)
-        return attachments
-
-    namespace = getns_prefix(host, port)
-    result = host.command(
-        "sonic-db-cli {} CONFIG_DB KEYS 'PORT|*'".format(namespace),
-        module_ignore_errors=True, verbose=False)
-    assert not result.get("failed") and result.get("rc") == 0, \
-        "Unable to enumerate SONiC MACsec port bindings"
-    keys = [
-        key.strip()
-        for key in result["stdout"].splitlines()
-        if key.strip()
-    ]
-    attachments = set()
-    for key in keys:
-        assert key.startswith("PORT|"), \
-            "Unexpected CONFIG_DB port key {}".format(key)
-        binding = host.command(
-            "sonic-db-cli {} CONFIG_DB HGET {} macsec".format(
-                namespace, shlex.quote(key)),
-            module_ignore_errors=True, verbose=False)
-        assert not binding.get("failed") and binding.get("rc") == 0, \
-            "Unable to read SONiC MACsec binding {}".format(key)
-        if binding["stdout"].strip() == profile_name:
-            attachments.add(key.split("|", 1)[1])
-    return attachments
-
-
 def configured_ckns(host, port, name):
     if isinstance(host, EosHost):
         return {
@@ -220,11 +148,11 @@ def _key_identity(profile, role):
 
 def _profile_scope(host, port, profile):
     namespace = "" if isinstance(host, EosHost) else getns_prefix(host, port).strip()
-    return host.hostname, namespace, profile["name"] or ("unbound", port)
+    return host.hostname, namespace, profile["name"]
 
 
-def sa_state(host, port):
-    """Parse `show macsec <port>`. The output contains SAKs, so it is never logged."""
+def transmit_saks(host, port):
+    """Read the selected transmit SAKs without logging their values."""
     output = host.command("show macsec {} {}".format(getns_prefix(host, port), port), verbose=False)["stdout"]
     blocks = [(None, None, {})]
     for line in output.splitlines():
@@ -234,16 +162,9 @@ def sa_state(host, port):
         else:
             field, _, value = line.strip().partition(" ")
             blocks[-1][2][field] = value.strip()
-    port_fields = blocks[0][2]
     encoding_ans = {fields.get("encoding_an") for section, _, fields in blocks if section == ("Egress", "SC")}
-    return {
-        "bound_profile": port_fields.get("profile"),
-        "enabled": port_fields.get("enable") == "true",
-        "tx_saks": [fields["sak"] for section, an, fields in blocks
-                    if section == ("Egress", "SA") and an in encoding_ans and "sak" in fields],
-        "rx_saks": {fields["sak"] for section, _, fields in blocks
-                    if section == ("Ingress", "SA") and fields.get("active") == "true" and "sak" in fields},
-    }
+    return {fields["sak"] for section, an, fields in blocks
+            if section == ("Egress", "SA") and an in encoding_ans and "sak" in fields}
 
 
 def _get_principal_ckns(state):
@@ -431,7 +352,7 @@ def get_dut_macsec_states(env, ports, principal, deadline=None, track_rekey=Fals
             if state is None or not re.fullmatch(r"[1-9]\d*\s+ms", state["hello"]):
                 problems.append("baseline hello interval unavailable or invalid")
             if track_rekey and not problems:
-                state["tx_saks"] = set(sa_state(duthost, port)["tx_saks"])
+                state["tx_saks"] = transmit_saks(duthost, port)
                 if not state["tx_saks"]:
                     problems.append("baseline transmit SAK unavailable")
             if problems:
@@ -464,7 +385,7 @@ def wait_for_dut_macsec_convergence(
             expected_principal = principal[port] if isinstance(principal, dict) else principal
             problems = get_link_protection_errors(state, env["profiles"][port], expected_principal, require_all_live)
             if require_rekey and not problems:
-                current = set(sa_state(duthost, port)["tx_saks"])
+                current = transmit_saks(duthost, port)
                 if not current - previous_state["tx_saks"]:
                     problems.append("no new transmit SAK observed")
             if problems:
@@ -500,7 +421,7 @@ def verify_periodic_rekey(env, port, principal=None, require_all_live=True, dead
         if get_link_protection_errors(
                 state, profile, principal, require_all_live):
             return False
-        initial_tx_saks = set(sa_state(duthost, port)["tx_saks"])
+        initial_tx_saks = transmit_saks(duthost, port)
         if not initial_tx_saks:
             return False
         key_server_period = get_key_server_rekey_period(env, port, state)
@@ -512,7 +433,7 @@ def verify_periodic_rekey(env, port, principal=None, require_all_live=True, dead
         if get_link_protection_errors(
                 state, profile, principal, require_all_live):
             return False
-        return bool(set(sa_state(duthost, port)["tx_saks"]) - initial_tx_saks)
+        return bool(transmit_saks(duthost, port) - initial_tx_saks)
 
     assert _bounded_poll(MKA_TIMEOUT, 1, 0, _capture_initial_tx_saks, deadline), \
         "{} is not secured by the expected CA".format(port)
@@ -2034,28 +1955,11 @@ def select_pair(duthost, ctrl_links, upstream_links):
         "Need two same-ASIC MACsec links to distinct routed neighbors, each direct or a 1-member PortChannel")
 
 
-def get_bound_profile_settings(host, port, candidates):
-    """Read the bound or explicitly selected installed profile, never unrelated candidates."""
-    name = bound_profile(host, port)
-    originally_bound = name is not None
-    if name is None:
-        name = candidates[0]["name"]
+def get_bound_profile_settings(host, port, name):
+    """Read the installed profile, including the original keys needed for restoration."""
     fields = eos_profile(host, name) if isinstance(host, EosHost) else profile_fields(host, port, name)
-    if fields is None:
-        assert not originally_bound, "Bound MACsec profile is missing"
-        return dict(candidates[0], name=None)
-    ck_names = ({
-        line.split()[1].lower()
-        for line in fields
-        if line.startswith("key ")
-        and not line.startswith("key retirement ")
-    }
-                if isinstance(host, EosHost) else {
-                    fields[key].lower() for key in ("primary_ckn", "fallback_ckn") if key in fields})
-    matches = [candidate for candidate in candidates if _expected_ckns(candidate) == ck_names]
-    profile = dict(matches[0] if matches else candidates[0], name=name)
-    for field in ("primary_cak", "primary_ckn", "fallback_cak", "fallback_ckn"):
-        profile.pop(field, None)
+    assert fields is not None, "Bound MACsec profile {} is missing on {}".format(name, host.hostname)
+    profile = {"name": name}
     if isinstance(host, EosHost):
         keys = [
             line.split()
@@ -2063,6 +1967,8 @@ def get_bound_profile_settings(host, port, candidates):
             if line.startswith("key ")
             and not line.startswith("key retirement ")
         ]
+        if not any(len(key) == 5 and key[4] == "fallback" for key in keys):
+            pytest.skip("MACsec profile {} on {} has no fallback key".format(name, host.hostname))
         for key in keys:
             supported_format = len(key) in (4, 5) and key[2] == "7"
             assert supported_format, "Unsupported EOS MACsec key configuration"
@@ -2081,10 +1987,11 @@ def get_bound_profile_settings(host, port, candidates):
                        cipher_suite=cipher_names[cipher[0]], policy="security",
                        send_sci="true" if "sci" in fields else "false")
     else:
-        for role in ("primary", "fallback"):
+        for role in ("fallback", "primary"):
             ckn = fields.get(role + "_ckn")
-            if not ckn:
-                continue
+            if not ckn and role == "fallback":
+                pytest.skip("MACsec profile {} on {} has no fallback key".format(name, host.hostname))
+            assert ckn, "Bound primary CKN is missing"
             result = host.command(
                 "sonic-db-cli {} CONFIG_DB HGET {} {}".format(
                     getns_prefix(host, port), shlex.quote("MACSEC_PROFILE|" + name), role + "_cak"),
@@ -2092,6 +1999,8 @@ def get_bound_profile_settings(host, port, candidates):
             succeeded = not result.get("failed") and result.get("rc") == 0
             assert succeeded, "Unable to read bound MACsec key"
             cak = result["stdout"].strip()
+            if not cak and role == "fallback":
+                pytest.skip("MACsec profile {} on {} has no fallback key".format(name, host.hostname))
             assert bool(cak), "Bound MACsec CAK is missing"
             profile[role + "_ckn"] = ckn
             profile[role + "_cak"] = cak
@@ -2100,208 +2009,57 @@ def get_bound_profile_settings(host, port, candidates):
             profile[field] = int(fields[field]) if field == "priority" else fields[field]
         profile["rekey_period"] = int(fields.get("rekey_period", 0))
     assert bool(profile.get("primary_cak")) and bool(profile.get("primary_ckn")), "Bound primary CA is missing"
-    assert bool(profile.get("fallback_cak")) == bool(profile.get("fallback_ckn")), "Incomplete bound fallback CA"
     return profile
 
 
-def wait_for_original_macsec_links(original_bindings):
-    """Wait for both original protected endpoints, or cleanup of an originally unbound endpoint."""
-    def _original_links_ready():
-        for endpoints in original_bindings.values():
-            originally_protected = all(name is not None for _, _, name in endpoints)
-            for host, port, name in endpoints:
-                if bound_profile(host, port) != name:
-                    return False
-                if originally_protected and not host.iface_macsec_ok(port):
-                    return False
-                if name is None:
-                    if isinstance(host, EosHost):
-                        if host.iface_macsec_ok(port):
-                            return False
-                    else:
-                        state = sa_state(host, port)
-                        if state["enabled"] or state["tx_saks"] or state["rx_saks"]:
-                            return False
-        return True
-
-    assert wait_until(300, 3, 0, _original_links_ready), "MACsec did not recover on the original bindings"
-
-
-@contextmanager
-def prepare_fallback_profiles(env, candidates):
-    """Reuse known bound profiles; own only replacement baselines missing fallback."""
-    cache = {}
-    original_bindings = {}
+def load_bound_profiles(env):
+    """Read bound profiles and include controlled links that share those profiles."""
+    duthost = env["duthost"]
+    bindings = {}
+    scopes = {}
     for port, neighbor in env["control_links"].items():
-        original_bindings[port] = [
-            (env["duthost"], port, bound_profile(env["duthost"], port)),
-            (neighbor["host"], neighbor["port"], bound_profile(neighbor["host"], neighbor["port"])),
-        ]
-    active = set(env["links"])
-    isolated_scopes = set()
-    attachment_cache = {}
-    while True:
-        for port, neighbor in env["control_links"].items():
-            if port not in active or port in env["profiles"]:
-                continue
-            for (host, endpoint_port, _), target in zip(
-                    original_bindings[port], (env["profiles"], env["peer_profiles"])):
-                known_profiles = [env.get("suite_profiles", {}).get(port, candidates[0])] + candidates
-                profile = get_bound_profile_settings(host, endpoint_port, known_profiles)
-                scope = _profile_scope(host, endpoint_port, profile)
-                target[port] = cache.setdefault(scope, profile)
-
-        operations = get_profile_operations(env, active)
-        scopes = {
-            _profile_scope(host, endpoint_port, profile):
-            (host, endpoint_port, profile)
-            for host, endpoint_port, profile in operations
-            if profile["name"] is not None
+        endpoints = ((duthost, port), (neighbor["host"], neighbor["port"]))
+        bindings[port] = [(host, endpoint, bound_profile(host, endpoint)) for host, endpoint in endpoints]
+        scopes[port] = {
+            _profile_scope(host, endpoint, {"name": name})
+            for host, endpoint, name in bindings[port] if name
         }
-        added = set()
-        for scope, (host, endpoint_port, profile) in scopes.items():
-            if scope not in attachment_cache:
-                attachment_cache[scope] = _profile_attachments(
-                    host, endpoint_port, profile["name"])
-            attachments = attachment_cache[scope]
-            managed = {
-                managed_port
-                for managed_port, endpoints in original_bindings.items()
-                if any(
-                    name is not None
-                    and _profile_scope(
-                        endpoint_host, managed_endpoint,
-                        {"name": name}) == scope
-                    for endpoint_host, managed_endpoint, name in endpoints)
-            }
-            managed_attachments = {
-                managed_endpoint
-                for endpoints in original_bindings.values()
-                for endpoint_host, managed_endpoint, name in endpoints
-                if name is not None
-                and _profile_scope(
-                    endpoint_host, managed_endpoint,
-                    {"name": name}) == scope
-            }
-            assert managed_attachments <= attachments, \
-                "MACsec profile attachment enumeration is incomplete"
-            if attachments - managed_attachments:
-                isolated_scopes.add(scope)
-            else:
-                added.update(managed)
-        if added <= active:
+    active = set(env["links"])
+    while True:
+        shared = set().union(*(scopes[port] for port in active))
+        added = {port for port in scopes if port not in active and scopes[port] & shared}
+        if not added:
             break
         active.update(added)
 
-    for port in active:
-        if (env["duthost"].facts["asic_type"] == "vs"
-                and isinstance(
-                    env["control_links"][port]["host"], EosHost)
-                and "false" in (
-                    env["profiles"][port]["send_sci"],
-                    env["peer_profiles"][port]["send_sci"])):
-            pytest.skip(
-                "macsec on dut vsonic, neighbor eos, send_sci false")
+    env["active_ports"] = [port for port in bindings if port in active]
+    profiles = {}
+    for port in env["active_ports"]:
+        for (host, endpoint, name), target in zip(bindings[port], (env["profiles"], env["peer_profiles"])):
+            if not name:
+                pytest.skip("No MACsec profile is bound to {} {}".format(host.hostname, endpoint))
+            scope = _profile_scope(host, endpoint, {"name": name})
+            if scope not in profiles:
+                profiles[scope] = get_bound_profile_settings(host, endpoint, name)
+            target[port] = profiles[scope]
+        dut_profile, peer_profile = env["profiles"][port], env["peer_profiles"][port]
+        for role in ("primary", "fallback"):
+            matches = _key_identity(dut_profile, role) == _key_identity(peer_profile, role)
+            assert matches, "The DUT and peer do not share the {} CA on {}".format(role, port)
+        if (duthost.facts["asic_type"] == "vs" and isinstance(env["control_links"][port]["host"], EosHost)
+                and "false" in (dut_profile["send_sci"], peer_profile["send_sci"])):
+            pytest.skip("MACsec on a VS DUT with an EOS peer requires send_sci")
 
-    created = []
-    bindings = []
-    owned_profiles = {}
 
-    def _delete_owned(host, endpoint_port, profile):
-        assert not _profile_attachments(
-            host, endpoint_port, profile["name"]), \
-            "Cannot delete an attached test-owned MACsec profile"
-        delete_macsec_profile(host, profile["name"], namespace_option=getns_prefix(host, endpoint_port))
-
-    try:
-        for port in env["control_links"]:
-            if port not in active:
-                continue
-            dut_profile = env["profiles"][port]
-            peer_profile = env["peer_profiles"][port]
-            for profile, other in ((dut_profile, peer_profile), (peer_profile, dut_profile)):
-                if profile["name"] is None:
-                    for field in ("primary_cak", "primary_ckn", "fallback_cak", "fallback_ckn"):
-                        if other.get(field):
-                            profile[field] = other[field]
-            same_primary = _key_identity(dut_profile, "primary") == _key_identity(peer_profile, "primary")
-            assert same_primary, (
-                "The selected link does not share the suite primary CA")
-            endpoint_scopes = [
-                _profile_scope(host, endpoint_port, profile)
-                for (host, endpoint_port, _), profile in zip(
-                    original_bindings[port],
-                    (dut_profile, peer_profile))
-            ]
-            effective_profiles = [
-                owned_profiles.get(scope, profile)
-                for scope, profile in zip(
-                    endpoint_scopes, (dut_profile, peer_profile))
-            ]
-            fallback_profiles = [
-                p for p in effective_profiles
-                if p.get("fallback_cak")]
-            if len(fallback_profiles) == 2:
-                same_fallback = (
-                    _key_identity(
-                        effective_profiles[0], "fallback")
-                    == _key_identity(
-                        effective_profiles[1], "fallback"))
-                assert same_fallback, (
-                    "The selected link does not share the suite fallback CA")
-            fallback_pair = (
-                _key_pair(fallback_profiles[0], "fallback") if fallback_profiles
-                else generate_cak_ckn_pair(dut_profile["cipher_suite"]))
-            for (host, endpoint_port, original_name), target in zip(
-                    original_bindings[port], (env["profiles"], env["peer_profiles"])):
-                profile = target[port]
-                scope = _profile_scope(host, endpoint_port, profile)
-                needs_owned = (
-                    scope in isolated_scopes
-                    or profile["name"] is None
-                    or not profile.get("fallback_cak"))
-                if needs_owned and scope in owned_profiles:
-                    profile = owned_profiles[scope]
-                elif needs_owned:
-                    name = "FC" + uuid.uuid4().hex[:12]
-                    assert not profile_exists(host, name), "Refusing to overwrite an existing MACsec profile"
-                    profile = dict(profile, name=name, fallback_cak=fallback_pair[0], fallback_ckn=fallback_pair[1])
-                    owned_profiles[scope] = profile
-                    created.append((host, endpoint_port, profile))
-                    set_macsec_profile(
-                        host, name, profile["priority"], profile["cipher_suite"],
-                        *_key_pair(profile, "primary"), profile["policy"], profile["send_sci"],
-                        profile["rekey_period"], *_key_pair(profile, "fallback"),
-                        namespace_option=getns_prefix(host, endpoint_port))
-                if profile["name"] != original_name:
-                    bindings.append((host, endpoint_port, original_name))
-                    if original_name is not None:
-                        disable_macsec_port(host, endpoint_port)
-                    enable_macsec_port(host, endpoint_port, profile["name"])
-                target[port] = profile
-
-        # Only reused profiles link ports together; newly owned baselines are unique per endpoint.
-        env["active_ports"] = [port for port in env["control_links"] if port in active]
-        for host, endpoint_port, profile in get_profile_operations(env):
-            assert profile.get("fallback_cak") and profile.get("fallback_ckn"), (
-                "Every affected MACsec binding must have a suite-known fallback")
-            assert configured_ckns(host, endpoint_port, profile["name"]) == _expected_ckns(profile)
-        yield
-    finally:
-        with ExitStack() as cleanup:
-            cleanup.callback(wait_for_original_macsec_links, {
-                port: original_bindings[port] for port in active})
-            for host, endpoint_port, profile in created:
-                cleanup.callback(_delete_owned, host, endpoint_port, profile)
-            for host, endpoint_port, name in bindings:
-                if name is not None:
-                    cleanup.callback(enable_macsec_port, host, endpoint_port, name)
-                cleanup.callback(disable_macsec_port, host, endpoint_port)
+@pytest.fixture(scope="module", autouse=True)
+def load_macsec_info():
+    """Use the installed profiles instead of running the default binding setup."""
+    yield
 
 
 @pytest.fixture(scope="module")
-def fallback_env(macsec_duthost, ctrl_links, upstream_links, macsec_profile, port_profiles, tbinfo):
-    """Use suite-bound fallback profiles, creating baselines only when fallback is missing."""
+def fallback_env(request, macsec_duthost, ctrl_links, upstream_links, macsec_profile, tbinfo):
+    """Use the bound profiles, or skip if the affected links have no fallback key."""
     duthost = macsec_duthost
     result = duthost.command("show macsec --mka", module_ignore_errors=True)
     if "no such option" in result.get("stderr", "").lower():
@@ -2311,14 +2069,12 @@ def fallback_env(macsec_duthost, ctrl_links, upstream_links, macsec_profile, por
         duthost, tbinfo, ctrl_links, upstream_links)
     links = select_pair(duthost, ctrl_links, routed_links)
     env = {"duthost": duthost, "links": links, "control_links": ctrl_links, "upstream_links": routed_links,
-           "profiles": {}, "peer_profiles": {}, "active_ports": list(links),
-           "suite_profiles": {port: (port_profiles or {}).get(port, macsec_profile) for port in ctrl_links},
-           "base_profile_name": macsec_profile["name"]}
-    candidates = [macsec_profile] + list((port_profiles or {}).values())
-    with prepare_fallback_profiles(env, candidates):
-        env["profile"] = env["profiles"][next(iter(links))]
-        wait_for_primary_macsec_links(env)
-        yield env
+           "profiles": {}, "peer_profiles": {}, "base_profile_name": macsec_profile["name"]}
+    load_bound_profiles(env)
+    request.getfixturevalue("macsec_feature")
+    env["profile"] = env["profiles"][next(iter(links))]
+    wait_for_primary_macsec_links(env)
+    return env
 
 
 @pytest.fixture
