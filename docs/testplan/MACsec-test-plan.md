@@ -48,7 +48,7 @@
 | Check the Data plane                                                 | Completed |                                                   |
 | Refresh SAK - timer based                                            | Completed |                                                   |
 | Refresh SAK - packet number based                                    |  Ongoing  |                                                   |
-| MACsec Key rotation, Primary/Fallback CAK                            | Not start | Feature hasn't been supported                    |
+| MACsec Key rotation, Primary/Fallback CAK                            |  Ongoing  |                                                   |
 | MACsec Counters                                                      |  Ongoing  |                                                   |
 | COPP                                                                 |  Ongoing  |                                                   |
 | Port channel with MACsec                                             | Completed |                                                   |
@@ -116,6 +116,32 @@ About the detail to set the testbed, please refer the doc: https://github.com/so
 
 ``` bash
 ./run_tests.sh -u -n vms-kvm-t0 -d vlab-01 -c macsec/test_macsec.py -f vtestbed.csv -i veos_vtb -e "--neighbor_type=sonic"
+```
+
+Fallback cases reuse the selected shared or per-interface profiles and their current bindings.
+Only profiles missing fallback get a temporary dual-CA baseline. Compatible installed profiles can also
+be temporarily bound to initially unbound ports without being deleted. Cleanup restores the original
+bindings and waits for both endpoints of originally protected links to recover.
+If a selected profile also has unmanaged attachments, the test leaves that profile and those ports
+untouched and moves only the affected managed endpoints to one test-owned counterpart per host,
+profile and namespace. Original MACsec feature-enable states are preserved on the DUT and SONiC peers.
+Peer-primary withdrawal cases temporarily select EOS `key retirement immediate` on the tested profile
+and restore its original setting afterward.
+`--per_interface_macsec` is supported. `--macsec_profile all` excludes the static fallback profiles.
+VS DUT links to EOS require `send_sci=true` in both effective endpoint profiles.
+Existing EOS profiles must expose type-7 keys and explicit cipher/priority settings for restoration.
+SONiC binding snapshots use CONFIG_DB rather than operational SA state; key reads target the selected
+profile in its ASIC namespace. EOS uses the existing
+`show running-config section mac security` response, which can include other profiles, and filters
+the requested profile locally. Raw output is suppressed and CAKs stay within the test process.
+Failure reports omit CAK-bearing locals and argument values, including with `--showlocals`.
+Setup follows reused-profile sharing once and reads each selected profile's settings once per endpoint.
+On LRH/URH, the module derives routed controlled peers from the topology's IPv4 minigraph BGP sessions
+instead of assuming T1/T3 neighbor labels.
+The CLI and live-link cases remain in the same module with their existing selectors and explicit cleanup.
+
+```
+./run_tests.sh -u -n vms-kvm-t0 -d vlab-01 -c macsec/test_fallback_cak.py -f vtestbed.csv -i veos_vtb -e "--neighbor_type=sonic --macsec_profile=MACSEC_PROFILE_FALLBACK"
 ```
 
 ## Common Configuration
@@ -336,7 +362,51 @@ SAI_MACSEC_SA_ATTR_CONFIGURED_EGRESS_XPN            │
 
 #### MACsec Key rotation, Primary/Fallback CAK
 
-   TODO
+Covers the [fallback CAK HLD](https://github.com/sonic-net/SONiC/pull/2495) and [MKA state HLD](https://github.com/sonic-net/SONiC/pull/2545).
+Uses two same-ASIC links to distinct neighbors and matching primary and fallback CAKs.
+Traffic runs between the neighbors through the DUT. Check the selected CA with `show macsec --mka`;
+use `show macsec <port>` to observe a new transmit SAK where a rekey is expected.
+macsecmgrd applies key updates in place and does not guarantee hitless updates. Zero-loss cases are operator-staged, with the other CA live on every link.
+
+- Operational state
+    1. Check both CKNs and the rekey period in the profile.
+    2. Check both endpoints are secured by the primary CA.
+
+- Staged primary/fallback rotation
+    1. Ping both ways at 10 pps.
+    2. Replace each affected DUT profile once, then its peers. For the primary, expect the fallback CA in between.
+    3. Expect the primary CA and no packet loss. Restore the original CAKs outside the measured window.
+
+- Periodic rekey during rotation
+    1. Skip only this case if the selected key server's rekey timer is disabled.
+    2. Keep the existing timer. Observe natural SAK refreshes before and after CAK rotation, with unchanged CKNs.
+    3. Expect no packet loss. A CAK-induced SAK change alone does not count.
+
+- Peer primary loss/mismatch
+    1. Start bidirectional ICMP at 10 pps and 1200-byte UDP at 5 Mbit/s payload per direction before changing keys.
+    2. Remove the EOS primary or replace it with a mismatched key. Leave the DUT and fallback keys unchanged; both endpoints must use the fallback. SONiC peers exercise direct replacement.
+    3. The periodic variant observes a natural SAK refresh while fallback protects traffic, first with the peer primary absent, then with a mismatch.
+    4. Restore the matching primary and check primary protection and a new transmit SAK. Wait for a protected observation before each key change.
+    5. Stop UDP sends, drain the receivers, and require no missing ICMP or UDP sequences. On a transition failure, finish measuring before restoring keys and retain the original failure.
+
+- Primary update without a live fallback
+    1. Make one peer's fallback CAK wrong. Expect no live fallback peer on that port.
+    2. Update the DUT primary CAK. Expect the new primary and fallback participants, config in-sync, on that port. Traffic loss is allowed.
+    3. A sibling sharing that profile moves to fallback; a distinct profile stays on its original primary.
+    4. Update only affected peers. Expect each port on its configured primary.
+
+- Both CAKs wrong
+    1. On SONiC peers, pin the protected loopback routes and verify both endpoints can observe the test requests.
+    2. Replace both peer CAKs with mismatches. Require the routes to remain installed and no requests to arrive in either direction.
+    3. Restore the matching keys and verify requests arrive in both directions. Only test-owned routes and diagnostic files are removed.
+
+- Profile validation
+    1. Add a profile with half a fallback key, a duplicate CKN or an invalid CAK. Expect failure.
+    2. Update an unattached profile primary. Expect the new CKN.
+    3. Update with an unchanged, unknown, colliding or invalid key, or on a primary-only profile. Expect failure and no change.
+
+Not covered: config reload, reboot and EOS SAK inspection.
+Component tests cover WPA key remove/add order, add retry and persistent `degraded` status; there is no public stimulus for them.
 
 #### MACsec Counters
 
