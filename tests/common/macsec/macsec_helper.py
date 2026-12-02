@@ -673,6 +673,115 @@ def get_macsec_counters(duthost, port):
     return (out_dict['egress'], out_dict['ingress'])
 
 
+def get_mka_status(host, port):
+    '''
+    Parse `show macsec --mka <port>` into a dict, or None when the port has no MKA session.
+    Participants are keyed by lower-case CKN:
+    {'role': 'primary'|'fallback', 'principal': bool, 'active': bool, 'live': int}
+    '''
+    output = host.command("show macsec {} --mka {}".format(getns_prefix(host, port), port),
+                          verbose=False)["stdout"]
+    if (not output.strip()
+            or "MKA session state for {} is missing".format(port) in output):
+        return None
+    labels = {
+        "Interface": "interface",
+        "Profile": "profile",
+        "PAE KaY status": "kay",
+        "Controlled port mode": "mode",
+        "Failed": "failed",
+        "Config status": "config",
+        "MKA hello time": "hello",
+    }
+    status = {}
+    lines = output.splitlines()
+    for line in lines:
+        key, _, value = line.partition(":")
+        key = key.strip()
+        if key in labels:
+            status[labels[key]] = value.strip()
+        elif key == "Local key server":
+            status["local_key_server"] = value.strip().lower()
+    missing = sorted(set(labels.values()) - status.keys())
+    if missing or status.get("interface") != port:
+        details = []
+        if missing:
+            details.append("missing labels {}".format(missing))
+        if status.get("interface") != port:
+            details.append(
+                "interface={!r}".format(status.get("interface")))
+        raise ValueError(
+            "Incomplete public MKA status for {}: {}".format(
+                port, ", ".join(details)))
+
+    allowed = {
+        "kay": {"active", "not-active", "-"},
+        "mode": {
+            "secured", "authenticated-only", "inactive",
+            "inconsistent", "failed", "-",
+        },
+        "failed": {"true", "false", "-"},
+        "config": {"in-sync", "degraded", "-"},
+    }
+    invalid = sorted(
+        field for field, values in allowed.items()
+        if status[field] not in values)
+    if invalid:
+        raise ValueError(
+            "Invalid public MKA fields for {}: {}".format(
+                port, invalid))
+    if status["hello"] != "-" and not re.fullmatch(
+            r"\d+\s+ms", status["hello"]):
+        raise ValueError(
+            "Invalid public MKA hello time for {}".format(port))
+    status["failed"] = {
+        "true": True,
+        "false": False,
+        "-": None,
+    }[status["failed"]]
+
+    status["participants"] = {}
+    header = next((i for i, line in enumerate(lines)
+                   if line.split()[:5] == [
+                       "CKN", "Role", "Principal", "Active", "Live",
+                   ]), None)
+    if header is None:
+        if "No MACsec MKA participant state found" not in output:
+            raise ValueError(
+                "Missing public MKA participant table for {}".format(
+                    port))
+        return status
+    for line in lines[header + 2:]:
+        if not line.strip():
+            break
+        fields = line.split()
+        if len(fields) < 5:
+            raise ValueError(
+                "Malformed public MKA participant row for {}".format(
+                    port))
+        ckn, role, principal, active, live = fields[:5]
+        valid_ckn = ckn == "-" or bool(re.fullmatch(
+            r"(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{64})", ckn))
+        valid_bool = {"true", "false", "-"}
+        if (not valid_ckn
+                or role not in ("primary", "fallback", "-")
+                or principal not in valid_bool
+                or active not in valid_bool
+                or not (live == "-" or live.isdigit())
+                or ckn.lower() in status["participants"]):
+            raise ValueError(
+                "Malformed public MKA participant row for {}".format(
+                    port))
+        status["participants"][ckn.lower()] = {
+            "role": role,
+            "principal": (
+                None if principal == "-" else principal == "true"),
+            "active": None if active == "-" else active == "true",
+            "live": None if live == "-" else int(live),
+        }
+    return status
+
+
 def clear_macsec_counters(duthost):
     assert duthost.command("sonic-clear macsec")["failed"] is False
 

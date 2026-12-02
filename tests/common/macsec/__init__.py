@@ -2,7 +2,9 @@ import collections
 import json
 import logging
 import os
+import secrets
 import sys
+from contextlib import ExitStack
 from ipaddress import ip_address, IPv4Address
 
 import natsort
@@ -14,6 +16,7 @@ if sys.version_info.major > 2:
 
 from .macsec_config_helper import enable_macsec_feature
 from .macsec_config_helper import disable_macsec_feature
+from .macsec_config_helper import get_macsec_feature_state
 from .macsec_config_helper import setup_macsec_configuration
 from .macsec_config_helper import cleanup_macsec_configuration
 from .macsec_config_helper import is_macsec_configured
@@ -22,13 +25,18 @@ from .macsec_config_helper import generate_macsec_profile
 from .macsec_config_helper import setup_macsec_multi_profile_configuration
 from .macsec_config_helper import cleanup_macsec_multi_profile_configuration
 from .macsec_config_helper import enable_macsec_port
-from .macsec_helper import load_all_macsec_info, getns_prefix
+from .macsec_config_helper import get_macsec_port_profile
+from .macsec_helper import load_all_macsec_info
 
+from tests.common.devices.eos import EosHost
 # flake8: noqa: F401
 from tests.common.plugins.sanity_check import sanity_check
 from tests.common.utilities import wait_until
 
 logger = logging.getLogger(__name__)
+
+# Fallback profiles require explicit selection instead of "--macsec_profile all".
+FALLBACK_ONLY_PROFILES = {"MACSEC_PROFILE_FALLBACK", "MACSEC_PROFILE_FALLBACK_INTEGRITY"}
 
 
 class MacsecPlugin(object):
@@ -48,7 +56,7 @@ class MacsecPlugin(object):
     def _generate_macsec_profile(self, metafunc):
         value = metafunc.config.getoption("macsec_profile")
         if value == 'all':
-            return natsort.natsorted(list(self.macsec_profiles.keys()))
+            return natsort.natsorted(name for name in self.macsec_profiles if name not in FALLBACK_ONLY_PROFILES)
         return [x for x in value.split(',') if x in self.macsec_profiles]
 
     def pytest_generate_tests(self, metafunc):
@@ -75,14 +83,20 @@ class MacsecPlugin(object):
 
         Returns ``None`` in single-profile mode.
         When ``--per_interface_macsec`` is set, generates a unique
-        ``MACSEC_PROFILE_<port>`` for every controlled port using the same
+        test-owned profile for every controlled port using the same
         cipher_suite, policy, send_sci, priority, and rekey_period as the base
-        ``--macsec_profile``, but with unique CAK/CKN per port.
+        ``--macsec_profile``, but with unique CAK/CKN per port and role.
         """
         if not request.config.getoption("per_interface_macsec", default=False):
             return None
         if len(ctrl_links) < 2:
             pytest.skip("Per-interface profile tests require at least 2 controlled links")
+        has_fallback_cak = bool(macsec_profile.get("fallback_cak"))
+        has_fallback_ckn = bool(macsec_profile.get("fallback_ckn"))
+        assert has_fallback_cak == has_fallback_ckn, \
+            "Base MACsec profile has incomplete fallback credentials"
+        profile_prefix = "MTEST_{}".format(
+            secrets.token_hex(4))
         profiles = {}
         for dut_port in ctrl_links:
             profiles[dut_port] = generate_macsec_profile(
@@ -92,26 +106,56 @@ class MacsecPlugin(object):
                 policy=macsec_profile["policy"],
                 send_sci=macsec_profile["send_sci"],
                 rekey_period=macsec_profile["rekey_period"],
+                include_fallback=has_fallback_cak,
             )
+            profiles[dut_port]["name"] = "{}_{}".format(
+                profile_prefix, dut_port)
         return profiles
 
     @pytest.fixture(scope="module")
     def start_macsec_service(self, macsec_duthost, macsec_nbrhosts):
         def __start_macsec_service():
-            enable_macsec_feature(macsec_duthost, macsec_nbrhosts)
+            return enable_macsec_feature(macsec_duthost, macsec_nbrhosts)
         return __start_macsec_service
 
     @pytest.fixture(scope="module")
     def stop_macsec_service(self, macsec_duthost, macsec_nbrhosts):
-        def __stop_macsec_service():
-            disable_macsec_feature(macsec_duthost, macsec_nbrhosts)
+        def __stop_macsec_service(changed_hosts=None):
+            disable_macsec_feature(
+                macsec_duthost, macsec_nbrhosts, hosts=changed_hosts)
         return __stop_macsec_service
 
     @pytest.fixture(scope="module")
-    def macsec_feature(self, start_macsec_service, stop_macsec_service):
-        start_macsec_service()
-        yield
-        stop_macsec_service()
+    def macsec_feature(
+            self, request, start_macsec_service, stop_macsec_service,
+            macsec_duthost, macsec_nbrhosts):
+        if request.node.path.name == "test_fallback_cak.py":
+            hosts = {
+                host.hostname: host
+                for host in [macsec_duthost] + [
+                    neighbor["host"]
+                    for neighbor in macsec_nbrhosts.values()]
+                if not isinstance(host, EosHost)
+            }
+            states = [(host, get_macsec_feature_state(host)) for host in hosts.values()]
+            for host, state in states:
+                if state == "always_disabled":
+                    pytest.skip("MACsec is always_disabled on {}".format(host.hostname))
+
+            with ExitStack() as cleanup:
+                for host, state in states:
+                    if state == "disabled":
+                        changed_hosts = enable_macsec_feature(host, {})
+                        cleanup.callback(disable_macsec_feature, host, {}, hosts=changed_hosts)
+                yield
+            return
+
+        changed_hosts = start_macsec_service()
+        try:
+            yield
+        finally:
+            if changed_hosts:
+                stop_macsec_service(changed_hosts)
 
     @pytest.fixture(scope="module")
     def startup_macsec(self, request, macsec_duthost, ctrl_links, macsec_profile, port_profiles, tbinfo):
@@ -128,17 +172,29 @@ class MacsecPlugin(object):
                         "macsec on dut vsonic, neighbor eos, send_sci false")
 
             if port_profiles:
-                # Save original profile bindings so shutdown can restore them.
-                self._original_profile_per_port = {}
-                for dut_port in ctrl_links:
-                    ns = getns_prefix(macsec_duthost, dut_port)
-                    cmd = "sonic-db-cli {} CONFIG_DB HGET 'PORT|{}' 'macsec'".format(
-                        ns, dut_port)
-                    output = macsec_duthost.command(cmd)['stdout'].strip()
-                    self._original_profile_per_port[dut_port] = output if output else None
+                self._original_profile_bindings = {}
+                self._created_per_interface_profiles = []
+                self._modified_per_interface_bindings = []
+                for dut_port, nbr in ctrl_links.items():
+                    self._original_profile_bindings[dut_port] = {
+                        "dut": get_macsec_port_profile(
+                            macsec_duthost, dut_port),
+                        "peer": get_macsec_port_profile(
+                            nbr["host"], nbr["port"]),
+                    }
 
-                setup_macsec_multi_profile_configuration(
-                    macsec_duthost, ctrl_links, port_profiles, tbinfo)
+                try:
+                    setup_macsec_multi_profile_configuration(
+                        macsec_duthost, ctrl_links, port_profiles, tbinfo,
+                        self._created_per_interface_profiles,
+                        self._modified_per_interface_bindings)
+                except BaseException:
+                    try:
+                        self._cleanup_per_interface(macsec_duthost, ctrl_links, port_profiles)
+                    except Exception:
+                        logger.exception(
+                            "Failed to clean partial per-interface setup")
+                    raise
 
                 logger.info(
                     "Setup per-interface MACsec configuration with profiles:\n{}".format(
@@ -150,9 +206,11 @@ class MacsecPlugin(object):
                 setup_macsec_configuration(macsec_duthost, ctrl_links,
                                            profile['name'], profile['priority'], profile['cipher_suite'],
                                            profile['primary_cak'], profile['primary_ckn'], profile['policy'],
-                                           profile['send_sci'], profile['rekey_period'], tbinfo)
+                                           profile['send_sci'], profile['rekey_period'], tbinfo,
+                                           profile.get('fallback_cak'), profile.get('fallback_ckn'))
             logger.info(
-                "Setup MACsec configuration with arguments:\n{}".format(locals()))
+                "Setup MACsec profile %s on %d controlled links",
+                profile["name"], len(ctrl_links))
 
         return __startup_macsec
 
@@ -161,31 +219,86 @@ class MacsecPlugin(object):
         def __shutdown_macsec():
             profile = macsec_profile
             if port_profiles:
-                cleanup_macsec_multi_profile_configuration(
-                    macsec_duthost, ctrl_links, port_profiles)
-                # Restore original profile bindings.
-                orig = getattr(self, '_original_profile_per_port', {})
-                for dut_port, nbr in list(ctrl_links.items()):
-                    orig_name = orig.get(dut_port)
-                    if orig_name:
-                        enable_macsec_port(macsec_duthost, dut_port, orig_name)
-                        enable_macsec_port(nbr["host"], nbr["port"], orig_name)
-                for dut_port, nbr in list(ctrl_links.items()):
-                    # only check the port if it was actually put back to an old macsec configuration
-                    if orig.get(dut_port):
-                        wait_until(300, 3, 0,
-                                   lambda dp=dut_port, n=nbr: macsec_duthost.iface_macsec_ok(dp) and
-                                   n["host"].iface_macsec_ok(n["port"]))
+                self._cleanup_per_interface(macsec_duthost, ctrl_links, port_profiles)
             else:
                 cleanup_macsec_configuration(macsec_duthost, ctrl_links, profile['name'])
         return __shutdown_macsec
 
+    def _cleanup_per_interface(self, duthost, ctrl_links, profiles):
+        created = self._created_per_interface_profiles
+        modified = self._modified_per_interface_bindings
+        try:
+            cleanup_macsec_multi_profile_configuration(duthost, ctrl_links, profiles, created, modified)
+        except BaseException:
+            try:
+                self._restore_original_profile_bindings(duthost, ctrl_links, modified)
+            except Exception:
+                logger.exception("Failed to restore MACsec bindings after cleanup failure")
+            raise
+        self._restore_original_profile_bindings(duthost, ctrl_links, modified)
+
+    def _restore_original_profile_bindings(
+            self, macsec_duthost, ctrl_links,
+            modified_bindings=None):
+        bindings = getattr(self, "_original_profile_bindings", {})
+
+        def _modified(host, port):
+            return modified_bindings is None or \
+                (host, port) in modified_bindings
+
+        for dut_port, nbr in ctrl_links.items():
+            original = bindings.get(dut_port, {})
+            dut_profile = original.get("dut")
+            peer_profile = original.get("peer")
+            if dut_profile and _modified(macsec_duthost, dut_port):
+                enable_macsec_port(
+                    macsec_duthost, dut_port, dut_profile)
+            if peer_profile and _modified(
+                    nbr["host"], nbr["port"]):
+                enable_macsec_port(
+                    nbr["host"], nbr["port"], peer_profile)
+
+        for dut_port, nbr in ctrl_links.items():
+            dut_modified = _modified(macsec_duthost, dut_port)
+            peer_modified = _modified(
+                nbr["host"], nbr["port"])
+            if not dut_modified and not peer_modified:
+                continue
+            original = bindings.get(dut_port, {})
+            dut_profile = original.get("dut")
+            peer_profile = original.get("peer")
+            assert wait_until(
+                60, 3, 0,
+                lambda dp=dut_port, n=nbr, dp_profile=dut_profile,
+                peer_profile=peer_profile, dm=dut_modified,
+                pm=peer_modified:
+                (not dm or get_macsec_port_profile(
+                    macsec_duthost, dp) == dp_profile)
+                and (not pm or get_macsec_port_profile(
+                    n["host"], n["port"]) == peer_profile)), \
+                "Original MACsec binding was not restored on {}".format(
+                    dut_port)
+            if (dut_modified or peer_modified) and \
+                    dut_profile and peer_profile:
+                assert wait_until(
+                    300, 3, 0,
+                    lambda dp=dut_port, n=nbr:
+                    macsec_duthost.iface_macsec_ok(dp)
+                    and n["host"].iface_macsec_ok(n["port"])), \
+                    "Restored MACsec link did not recover on {}".format(
+                        dut_port)
+
     @pytest.fixture(scope="module")
-    def macsec_setup(self, startup_macsec, shutdown_macsec, macsec_feature, macsec_duthost, macsec_profile,
+    def macsec_setup(self, request, startup_macsec, shutdown_macsec, macsec_feature, macsec_duthost, macsec_profile,
                      port_profiles, ctrl_links):
         '''
             setup macsec links
         '''
+        if request.node.path.name == "test_fallback_cak.py":
+            # Its fixture owns missing baselines and preserves every existing endpoint binding.
+            yield
+            return
+
         shutdown = False
         if get_macsec_enable_status(macsec_duthost) and get_macsec_profile(macsec_duthost):
 
@@ -194,7 +307,8 @@ class MacsecPlugin(object):
                 shutdown = True
                 startup_macsec()
             if macsec_preconfigured:
-                logger.info(f"Macsec is already configured for {macsec_profile}, skipping setup")
+                logger.info(
+                    "MACsec bindings are already configured; skipping setup")
         yield
         if shutdown:
             shutdown_macsec()
@@ -210,6 +324,10 @@ class MacsecPlugin(object):
         ``get_macsec_attr`` hits APP_DB before the egress SA row (and ``sak``)
         has been written by wpa_supplicant.
         """
+
+        if request.node.path.name == "test_fallback_cak.py":
+            # This module checks effective per-port profiles and SAs, not one assumed suite profile.
+            return
 
         if get_macsec_enable_status(macsec_duthost) and get_macsec_profile(macsec_duthost):
             try:

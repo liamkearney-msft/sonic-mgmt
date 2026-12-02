@@ -1,10 +1,11 @@
 import logging
+import re
 import secrets
 import time
 from passlib.hash import cisco_type7
 
 from tests.common.macsec.macsec_helper import get_mka_session, getns_prefix
-from tests.common.macsec.macsec_platform_helper import global_cmd, find_portchannel_from_member, get_portchannel
+from tests.common.macsec.macsec_platform_helper import find_portchannel_from_member, get_portchannel
 from tests.common.config_reload import config_reload
 from tests.common.devices.eos import EosHost
 from tests.common.utilities import wait_until
@@ -12,16 +13,20 @@ from tests.common.utilities import wait_until
 __all__ = [
     'enable_macsec_feature',
     'disable_macsec_feature',
+    'get_macsec_feature_state',
     'setup_macsec_configuration',
     'cleanup_macsec_configuration',
     'set_macsec_profile',
     'delete_macsec_profile',
     'enable_macsec_port',
     'disable_macsec_port',
+    'get_macsec_port_profile',
+    'macsec_profile_exists',
     'get_macsec_enable_status',
     'get_macsec_profile',
     'wait_for_macsec_cleanup',
     'generate_macsec_profile',
+    'update_macsec_profile_key',
     'setup_macsec_multi_profile_configuration',
     'cleanup_macsec_multi_profile_configuration',
 ]
@@ -41,8 +46,17 @@ def get_macsec_profile(host):
     return request.config.getoption("--macsec_profile", default=None)
 
 
+def _profile_namespaces(host, namespace_option):
+    if namespace_option is not None:
+        return [namespace_option]
+    return ["-n {}".format(ns) for ns in host.get_asic_namespace_list()] \
+        if host.is_multi_asic else [""]
+
+
 def set_macsec_profile(host, profile_name, priority, cipher_suite,
-                       primary_cak, primary_ckn, policy, send_sci, rekey_period=0):
+                       primary_cak, primary_ckn, policy, send_sci, rekey_period=0,
+                       fallback_cak=None, fallback_ckn=None,
+                       namespace_option=None):
     if isinstance(host, EosHost):
         eos_cipher_suite = {
             "GCM-AES-128": "aes128-gcm",
@@ -53,15 +67,20 @@ def set_macsec_profile(host, profile_name, priority, cipher_suite,
         lines = [
             'cipher {}'.format(eos_cipher_suite[cipher_suite]),
             'key {} 7 {}'.format(primary_ckn, primary_cak),
-            'mka key-server priority {}'.format(priority)
             ]
+        if fallback_cak:
+            lines.append('key {} 7 {} fallback'.format(fallback_ckn, fallback_cak))
+        lines.append('mka key-server priority {}'.format(priority))
         if rekey_period:
             lines.append('mka session rekey-period {}'.format(rekey_period))
         if send_sci == 'true':
             lines.append('sci')
-        host.eos_config(
+        result = host.eos_config(
             lines=lines,
-            parents=['mac security', 'profile {}'.format(profile_name)])
+            parents=['mac security', 'profile {}'.format(profile_name)],
+            module_ignore_errors=True, verbose=False)
+        assert not result.get("failed"), \
+            "Unable to configure EOS MACsec profile"
         return
 
     macsec_profile = {
@@ -73,18 +92,21 @@ def set_macsec_profile(host, profile_name, priority, cipher_suite,
         "send_sci" if send_sci == "true" else "no_send_sci": "",
         "rekey_period": rekey_period,
     }
+    if fallback_cak:
+        macsec_profile["fallback_cak"] = fallback_cak
+        macsec_profile["fallback_ckn"] = fallback_ckn
 
     opts = ""
     for k, v in list(macsec_profile.items()):
         opts += " --{} {}".format(k, v)
 
-    if host.is_multi_asic:
-        for ns in host.get_asic_namespace_list():
-            cmd = "config macsec -n {} profile add {} {}".format(ns, profile_name, opts)
-            host.command(cmd)
-    else:
-        cmd = "config macsec profile add {} {}".format(profile_name, opts)
-        host.command(cmd)
+    for namespace in _profile_namespaces(host, namespace_option):
+        cmd = "config macsec {} profile add {} {}".format(
+            namespace, profile_name, opts)
+        result = host.command(
+            cmd, module_ignore_errors=True, verbose=False)
+        assert not result.get("failed") and result.get("rc", 0) == 0, \
+            "Unable to configure MACsec profile"
 
     if send_sci == "false":
         # The MAC address of SONiC host is locally administrated
@@ -95,6 +117,31 @@ def set_macsec_profile(host, profile_name, priority, cipher_suite,
         # So, if send_sci = false and the neighbor device is SONiC VM,
         # LLDPd need to use the real MAC address as the source MAC address
         host.command("lldpcli configure system bond-slave-src-mac-type real")
+
+
+def update_macsec_profile_key(
+        host, profile_name, old_cak, old_ckn, new_cak, new_ckn,
+        is_fallback=False, namespace_option=None):
+    """Replace one primary or fallback key of a profile without unbinding its ports."""
+    if isinstance(host, EosHost):
+        suffix = " fallback" if is_fallback else ""
+        result = host.eos_config(
+            lines=['key {} 7 {}{}'.format(new_ckn, new_cak, suffix),
+                   'no key {} 7 {}{}'.format(old_ckn, old_cak, suffix)],
+            parents=['mac security', 'profile {}'.format(profile_name)],
+            module_ignore_errors=True, verbose=False)
+        assert not result.get("failed"), \
+            "Unable to update EOS MACsec profile key"
+        return
+
+    opts = "--old_ckn {} --new_ckn {} --new_cak {}".format(old_ckn, new_ckn, new_cak)
+    for namespace in _profile_namespaces(host, namespace_option):
+        result = host.command(
+            "config macsec {} profile update_cak {} {}".format(
+                namespace, profile_name, opts),
+            module_ignore_errors=True, verbose=False)
+        assert not result.get("failed") and result.get("rc", 0) == 0, \
+            "Unable to update MACsec profile key"
 
 
 def is_macsec_configured(host, mac_profile, ctrl_links):
@@ -125,14 +172,19 @@ def is_macsec_configured(host, mac_profile, ctrl_links):
     return is_profile_present and is_port_profile_present
 
 
-def delete_macsec_profile(host, profile_name):
+def delete_macsec_profile(
+        host, profile_name, namespace_option=None):
     if isinstance(host, EosHost):
         host.eos_config(
             lines=['no profile {}'.format(profile_name)],
             parents=['mac security'])
         return
 
-    if host.is_multi_asic:
+    if namespace_option is not None:
+        host.command(
+            "config macsec {} profile del {}".format(
+                namespace_option, profile_name))
+    elif host.is_multi_asic:
         for ns in host.get_asic_namespace_list():
             CMD_PREFIX = "-n {}".format(ns) if ns is not None else " "
             cmd = "config macsec {} profile del {}".format(CMD_PREFIX, profile_name)
@@ -183,35 +235,128 @@ def disable_macsec_port(host, port):
         host.command("sudo config portchannel {} member add {} {}".format(getns_prefix(host, port), pc["name"], port))
 
 
+def get_macsec_port_profile(host, port):
+    """Return the profile currently bound to one port, or None."""
+    if isinstance(host, EosHost):
+        result = host.eos_command(
+            commands=["show running-config interfaces {}".format(port)], verbose=False)
+        output = result["stdout"][0]
+        profiles = re.findall(
+            r"(?m)^\s*mac security profile\s+(\S+)\s*$",
+            output)
+        assert len(profiles) <= 1, \
+            "Multiple MACsec profiles are bound to {} {}".format(
+                host.hostname, port)
+        return profiles[0] if profiles else None
+
+    command = (
+        "sonic-db-cli {} CONFIG_DB HGET 'PORT|{}' 'macsec'"
+    ).format(getns_prefix(host, port), port)
+    output = host.command(command, verbose=False)["stdout"].strip()
+    return output or None
+
+
+def macsec_profile_exists(
+        host, profile_name, require_all_namespaces=False):
+    """Return whether *profile_name* exists on any/all relevant namespaces."""
+    if isinstance(host, EosHost):
+        result = host.eos_command(
+            commands=["show running-config section mac security"], verbose=False)
+        return bool(re.search(
+            r"(?m)^\s*profile\s+{}\s*$".format(
+                re.escape(profile_name)),
+            result["stdout"][0]))
+
+    namespaces = host.get_asic_namespace_list() \
+        if host.is_multi_asic else [None]
+    found = []
+    for namespace in namespaces:
+        prefix = "-n {}".format(namespace) if namespace else ""
+        command = "sonic-db-cli {} CONFIG_DB KEYS 'MACSEC_PROFILE|{}'".format(
+            prefix, profile_name)
+        found.append(bool(host.command(command)["stdout"].strip()))
+    return all(found) if require_all_namespaces else any(found)
+
+
 def replace_macsec_port(host, port, profile_name):
     disable_macsec_port(host, port)
     time.sleep(10)
     enable_macsec_port(host, port, profile_name)
 
 
+def _macsec_sonic_hosts(duthost, macsec_nbrhosts):
+    hosts = [duthost]
+    hosts.extend(
+        neighbor["host"] for neighbor in macsec_nbrhosts.values()
+        if not isinstance(neighbor["host"], EosHost))
+    return hosts
+
+
+def _macsec_processes_running(host):
+    num_asics = host.num_asics()
+    containers = host.shell(
+        "docker ps | grep macsec | grep -v grep",
+        module_ignore_errors=True)["stdout_lines"]
+    processes = host.shell(
+        "ps -ef | grep macsecmgrd | grep -v grep",
+        module_ignore_errors=True)["stdout_lines"]
+    return len(containers) >= num_asics and len(processes) >= num_asics
+
+
+def get_macsec_feature_state(host):
+    features, succeeded = host.get_feature_status()
+    state = features.get("macsec") if succeeded else None
+    assert state in ("enabled", "disabled", "always_enabled", "always_disabled"), \
+        "Unable to determine MACsec feature state on {}".format(host.hostname)
+    return state
+
+
+def _set_macsec_feature_state(host, state):
+    result = host.command(
+        "sudo config feature state macsec {}".format(state),
+        module_ignore_errors=True)
+    assert not result.get("failed") and result.get("rc", 0) == 0, \
+        "Unable to set MACsec feature state to {} on {}".format(state, host.hostname)
+
+
+def disable_macsec_feature(duthost, macsec_nbrhosts, hosts=None):
+    targets = (
+        list(hosts) if hosts is not None
+        else _macsec_sonic_hosts(duthost, macsec_nbrhosts))
+    first_error = None
+    for host in reversed(targets):
+        try:
+            _set_macsec_feature_state(host, "disabled")
+        except BaseException as error:
+            if first_error is None:
+                first_error = error
+            else:
+                logger.error(
+                    "Additional MACsec feature cleanup failure on %s: %r",
+                    host.hostname, error)
+    if first_error is not None:
+        raise first_error
+
+
 def enable_macsec_feature(duthost, macsec_nbrhosts):
-    nbrhosts = macsec_nbrhosts
-    num_asics = duthost.num_asics()
-    global_cmd(duthost, nbrhosts, "sudo config feature state macsec enabled")
-
-    def check_macsec_enabled():
-        if len(duthost.shell("docker ps | grep macsec | grep -v grep")["stdout_lines"]) < num_asics:
-            return False
-        if len(duthost.shell("ps -ef | grep macsecmgrd | grep -v grep")["stdout_lines"]) < num_asics:
-            return False
-        for nbr in [n["host"] for n in list(nbrhosts.values())]:
-            if isinstance(nbr, EosHost):
-                continue
-            if len(nbr.shell("docker ps | grep macsec | grep -v grep")["stdout_lines"]) < 1:
-                return False
-            if len(nbr.shell("ps -ef | grep macsecmgrd | grep -v grep")["stdout_lines"]) < 1:
-                return False
-        return True
-    assert wait_until(180, 5, 10, check_macsec_enabled)
-
-
-def disable_macsec_feature(duthost, macsec_nbrhosts):
-    global_cmd(duthost, macsec_nbrhosts, "sudo config feature state macsec disabled")
+    hosts = _macsec_sonic_hosts(duthost, macsec_nbrhosts)
+    initial = [(host, get_macsec_feature_state(host)) for host in hosts]
+    assert all(state != "always_disabled" for _, state in initial), "MACsec is always_disabled on a selected host"
+    changed_hosts = []
+    try:
+        for host, state in initial:
+            if state == "disabled":
+                changed_hosts.append(host)
+                _set_macsec_feature_state(host, "enabled")
+        assert wait_until(180, 5, 10, lambda: all(_macsec_processes_running(host) for host in hosts)), \
+            "MACsec feature did not become ready"
+    except BaseException:
+        try:
+            disable_macsec_feature(duthost, macsec_nbrhosts, hosts=changed_hosts)
+        except Exception:
+            logger.exception("MACsec feature rollback failed")
+        raise
+    return changed_hosts
 
 
 def _wait_for_macsec_cleanup_with_vs_recovery(host, interfaces, is_dut):
@@ -304,13 +449,14 @@ def cleanup_macsec_configuration(duthost, ctrl_links, profile_name):
 
 
 def setup_macsec_configuration(duthost, ctrl_links, profile_name, default_priority,
-                               cipher_suite, primary_cak, primary_ckn, policy, send_sci, rekey_period, tbinfo):
+                               cipher_suite, primary_cak, primary_ckn, policy, send_sci, rekey_period, tbinfo,
+                               fallback_cak=None, fallback_ckn=None):
     logger.info("Setup macsec configuration step1: set macsec profile")
     # 1. Set macsec profile. The profile is host-wide (no port arg), so the
     # profile is configured once on each host.
     set_macsec_profile(duthost, profile_name, default_priority,
                        cipher_suite, primary_cak, primary_ckn, policy,
-                       send_sci, rekey_period)
+                       send_sci, rekey_period, fallback_cak, fallback_ckn)
     neighbor_hosts = {}
     for nbr in ctrl_links.values():
         neighbor_hosts.setdefault(nbr["host"].hostname, nbr["host"])
@@ -321,7 +467,7 @@ def setup_macsec_configuration(duthost, ctrl_links, profile_name, default_priori
             priority = default_priority + 1
         set_macsec_profile(
             nbrhost, profile_name, priority, cipher_suite, primary_cak,
-            primary_ckn, policy, send_sci, rekey_period)
+            primary_ckn, policy, send_sci, rekey_period, fallback_cak, fallback_ckn)
 
     logger.info("Setup macsec configuration step2: enable macsec profile")
     # 2. Enable macsec profile
@@ -342,8 +488,17 @@ def setup_macsec_configuration(duthost, ctrl_links, profile_name, default_priori
     logger.info("Setup macsec configuration finished")
 
 
-def generate_macsec_profile(port_name, cipher_suite="GCM-AES-128", priority=64,
-                            policy="security", send_sci="true", rekey_period=0):
+def _generate_macsec_key_pair(cipher_suite):
+    key_bytes = 16 if "128" in cipher_suite else 32
+    cak = cisco_type7.hash(secrets.token_hex(key_bytes))
+    ckn = secrets.token_hex(key_bytes)
+    return cak, ckn
+
+
+def generate_macsec_profile(
+        port_name, cipher_suite="GCM-AES-128", priority=64,
+        policy="security", send_sci="true", rekey_period=0,
+        include_fallback=False):
     """Generate a MACsec profile with random CAK/CKN for a specific port.
 
     The profile is named ``MACSEC_PROFILE_<port_name>`` and the pre-shared keys
@@ -357,33 +512,16 @@ def generate_macsec_profile(port_name, cipher_suite="GCM-AES-128", priority=64,
         policy: "security" (encrypt) or "integrity" (auth only).
         send_sci: "true" or "false".
         rekey_period: Seconds between rekeying (0 = disabled).
+        include_fallback: Generate a second independent CAK/CKN pair.
 
     Returns:
         dict: A profile dict compatible with set_macsec_profile().
     """
 
-    # CAK length: AES-128 variants use 32 bytes (66 hex chars),
-    #             AES-256 variants use 64 bytes (130 hex chars).
-    # CKN length: AES-128 variants use 16 bytes (32 hex chars),
-    #             AES-256 variants use 32 bytes (64 hex chars).
-    if "128" in cipher_suite:
-        cak = secrets.token_hex(16)
-        # token_hex produces a string of n*2 chars (as each hex num is 2 chars)
-        # For CKN, this is interpreted as the literal password, so when passed to
-        # the type7 encoder each hex char is treated as its own byte.
-        # This is why the number passed to token hex is half the expected number of bytes,
-        # because the length of the string generated is double
-        ckn = secrets.token_hex(16)
-    else:
-        cak = secrets.token_hex(32)
-        ckn = secrets.token_hex(32)
-
-    # CAK is expected to be in "type7" encoding format
-    # This adds the extra byte to the cak / ckn length
-    cak = cisco_type7.hash(cak)
+    cak, ckn = _generate_macsec_key_pair(cipher_suite)
 
     profile_name = "MACSEC_PROFILE_{}".format(port_name)
-    return {
+    profile = {
         "name": profile_name,
         "priority": priority,
         "cipher_suite": cipher_suite,
@@ -393,9 +531,19 @@ def generate_macsec_profile(port_name, cipher_suite="GCM-AES-128", priority=64,
         "send_sci": send_sci,
         "rekey_period": rekey_period,
     }
+    if include_fallback:
+        fallback_cak, fallback_ckn = \
+            _generate_macsec_key_pair(cipher_suite)
+        profile.update({
+            "fallback_cak": fallback_cak,
+            "fallback_ckn": fallback_ckn,
+        })
+    return profile
 
 
-def setup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profiles, tbinfo):
+def setup_macsec_multi_profile_configuration(
+        duthost, ctrl_links, port_profiles, tbinfo,
+        created_profiles=None, modified_bindings=None):
     """Set up MACsec with a different profile per port.
 
     Each port in *ctrl_links* is configured with its own profile from
@@ -410,15 +558,44 @@ def setup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profiles,
             ``profile_dict`` has keys matching ``generate_macsec_profile``
             output.
         tbinfo: Testbed info dict.
+        created_profiles: Mutable list populated with profiles created by
+            this setup, including partial creates discovered after failure.
+        modified_bindings: Mutable list populated before each port binding
+            attempt so partial failures can be restored safely.
     """
     logger.info("Multi-profile setup step 1: set per-port macsec profiles")
+    created_profiles = [] if created_profiles is None else created_profiles
+    modified_bindings = [] if modified_bindings is None else modified_bindings
+
+    def _create_profile(host, profile, priority):
+        name = profile["name"]
+        if macsec_profile_exists(host, name):
+            raise RuntimeError(
+                "Refusing to overwrite existing MACsec profile {} on {}".format(
+                    name, host.hostname))
+        try:
+            set_macsec_profile(
+                host, name, priority,
+                profile["cipher_suite"], profile["primary_cak"],
+                profile["primary_ckn"], profile["policy"],
+                profile["send_sci"], profile["rekey_period"],
+                profile.get("fallback_cak"),
+                profile.get("fallback_ckn"))
+        except BaseException:
+            if macsec_profile_exists(host, name):
+                created_profiles.append((host, name))
+            raise
+        if not macsec_profile_exists(
+                host, name, require_all_namespaces=True):
+            if macsec_profile_exists(host, name):
+                created_profiles.append((host, name))
+            raise RuntimeError(
+                "MACsec profile {} was not created on {}".format(
+                    name, host.hostname))
+        created_profiles.append((host, name))
 
     for dut_port, profile in port_profiles.items():
-        set_macsec_profile(
-            duthost, profile["name"], profile["priority"],
-            profile["cipher_suite"], profile["primary_cak"],
-            profile["primary_ckn"], profile["policy"],
-            profile["send_sci"], profile["rekey_period"])
+        _create_profile(duthost, profile, profile["priority"])
     i = 0
     for dut_port, nbr in ctrl_links.items():
         profile = port_profiles[dut_port]
@@ -427,11 +604,7 @@ def setup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profiles,
             nbr_priority = profile["priority"] - 1
         else:
             nbr_priority = profile["priority"] + 1
-        set_macsec_profile(
-            nbr["host"], profile["name"], nbr_priority,
-            profile["cipher_suite"], profile["primary_cak"],
-            profile["primary_ckn"], profile["policy"],
-            profile["send_sci"], profile["rekey_period"])
+        _create_profile(nbr["host"], profile, nbr_priority)
         i += 1
         time.sleep(3)
 
@@ -440,8 +613,19 @@ def setup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profiles,
     for dut_port, nbr in list(ctrl_links.items()):
         profile = port_profiles[dut_port]
         time.sleep(3)
+        modified_bindings.append((duthost, dut_port))
         enable_macsec_port(duthost, dut_port, profile["name"])
+        if get_macsec_port_profile(duthost, dut_port) != profile["name"]:
+            raise RuntimeError(
+                "MACsec profile {} was not bound to {} {}".format(
+                    profile["name"], duthost.hostname, dut_port))
+        modified_bindings.append((nbr["host"], nbr["port"]))
         enable_macsec_port(nbr["host"], nbr["port"], profile["name"])
+        if get_macsec_port_profile(
+                nbr["host"], nbr["port"]) != profile["name"]:
+            raise RuntimeError(
+                "MACsec profile {} was not bound to {} {}".format(
+                    profile["name"], nbr["host"].hostname, nbr["port"]))
 
     logger.info("Multi-profile setup step 3: wait for macsec ready on each port")
 
@@ -455,7 +639,9 @@ def setup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profiles,
     logger.info("Multi-profile setup finished")
 
 
-def cleanup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profiles):
+def cleanup_macsec_multi_profile_configuration(
+        duthost, ctrl_links, port_profiles,
+        created_profiles=None, modified_bindings=None):
     """Clean up per-port MACsec profiles.
 
     Disables MACsec on every controlled port, then deletes each unique profile
@@ -465,30 +651,55 @@ def cleanup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profile
         duthost: DUT host object.
         ctrl_links: dict ``{dut_port: {name, host, port, ...}}``.
         port_profiles: dict ``{dut_port: profile_dict}``.
+        created_profiles: Profiles owned by this fixture. When omitted,
+            preserve the historical cleanup behavior for direct callers.
+        modified_bindings: Port bindings attempted by this fixture. When
+            omitted, preserve the historical cleanup behavior.
     """
+    legacy_cleanup = created_profiles is None and modified_bindings is None
     devices = set([nbr["host"] for nbr in ctrl_links.values()])
     if duthost.facts["asic_type"] == "vs":
         devices.add(duthost)
 
-    logger.info("Multi-profile cleanup step 1: disable macsec on all ports")
-    for dut_port, nbr in list(ctrl_links.items()):
-        time.sleep(3)
-        disable_macsec_port(duthost, dut_port)
-        disable_macsec_port(nbr["host"], nbr["port"])
+    if modified_bindings is None:
+        modified_bindings = []
+        for dut_port, nbr in ctrl_links.items():
+            modified_bindings.extend([
+                (duthost, dut_port),
+                (nbr["host"], nbr["port"]),
+            ])
+    if created_profiles is None:
+        created_profiles = []
+        for dut_port, nbr in ctrl_links.items():
+            profile_name = port_profiles[dut_port]["name"]
+            created_profiles.extend([
+                (duthost, profile_name),
+                (nbr["host"], profile_name),
+            ])
 
-    logger.info("Multi-profile cleanup step 2: delete per-port profiles")
-    for dut_port, nbr in list(ctrl_links.items()):
-        profile_name = port_profiles[dut_port]["name"]
-        delete_macsec_profile(duthost, profile_name)
-        delete_macsec_profile(nbr["host"], profile_name)
+    logger.info("Multi-profile cleanup step 1: disable modified macsec ports")
+    for host, port in modified_bindings:
+        time.sleep(3)
+        disable_macsec_port(host, port)
+
+    logger.info("Multi-profile cleanup step 2: delete created profiles")
+    for host, profile_name in created_profiles:
+        delete_macsec_profile(host, profile_name)
 
     logger.info("Multi-profile cleanup step 3: wait for automatic cleanup")
 
-    interfaces = list(ctrl_links.keys())
-    recovered = _wait_for_macsec_cleanup_with_vs_recovery(
-        duthost, interfaces, is_dut=True)
+    interfaces = [
+        port for host, port in modified_bindings
+        if host is duthost
+    ]
+    recovered = False
+    if interfaces:
+        recovered = _wait_for_macsec_cleanup_with_vs_recovery(
+            duthost, interfaces, is_dut=True)
 
-    for dut_port, nbr in list(ctrl_links.items()):
+    for dut_port, nbr in ctrl_links.items():
+        if (nbr["host"], nbr["port"]) not in modified_bindings:
+            continue
         neighbor_recovered = _wait_for_macsec_cleanup_with_vs_recovery(
             nbr["host"], [nbr["port"]], is_dut=False)
         recovered = neighbor_recovered or recovered
@@ -499,10 +710,12 @@ def cleanup_macsec_multi_profile_configuration(duthost, ctrl_links, port_profile
 
     logger.info("Multi-profile cleanup finished")
 
-    for d in devices:
-        if isinstance(d, EosHost):
-            continue
-        assert wait_until(30, 1, 0, lambda d=d: not get_mka_session(d))
+    if legacy_cleanup and modified_bindings:
+        for d in devices:
+            if isinstance(d, EosHost):
+                continue
+            assert wait_until(
+                30, 1, 0, lambda d=d: not get_mka_session(d))
 
 
 def wait_for_macsec_cleanup(host, interfaces, timeout=90):
