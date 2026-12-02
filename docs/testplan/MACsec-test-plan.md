@@ -405,6 +405,12 @@ macsecmgrd applies key updates in place and does not guarantee hitless updates. 
     2. Update an unattached profile primary. Expect the new CKN.
     3. Update with an unchanged, unknown, colliding or invalid key, or on a primary-only profile. Expect failure and no change.
 
+- Stress, with `--run-stress-tests`
+    1. Alternate primary and fallback rotations 10 times. Expect no packet loss.
+    2. Alternate EOS primary removal and mismatch 10 times in one continuous traffic window.
+    3. Repeat 40 alternating transitions with varying delays based on the configured rekey period. Check a natural refresh on fallback and recovery to primary on each iteration within a five-hour work budget.
+    4. Require zero loss in both traffic directions. Varying the timing does not prove that the withdrawal overlapped a particular rekey message; the stress cases use no packet captures.
+
 Not covered: config reload, reboot and EOS SAK inspection.
 Component tests cover WPA key remove/add order, add retry and persistent `degraded` status; there is no public stimulus for them.
 

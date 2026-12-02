@@ -3,6 +3,7 @@ import ipaddress
 import json
 import logging
 import math
+import random
 import re
 import shlex
 import time
@@ -39,6 +40,8 @@ REKEY_PERIOD = 30
 MKA_TIMEOUT = 60
 MKA_CONVERGE_TIMEOUT = 180
 SA_RETIRE_TIMEOUT = 20
+STRESS_ROTATIONS = 10
+REKEY_COLLISION_ATTEMPTS = 40
 REKEY_COLLISION_SECONDS = 5 * 60 * 60
 REKEY_CLEANUP_SECONDS = 300
 UDP_PAYLOAD_BYTES = 1200
@@ -2368,6 +2371,17 @@ def test_cak_rotation_with_periodic_rekey(fallback_env, role):
     verify_hitless_cak_rotation(fallback_env, role, verify_rekey=True)
 
 
+@pytest.mark.stress_test
+def test_back_to_back_cak_rotation_stress(fallback_env):
+    """Alternate primary and fallback rotations, each in its own zero-loss window."""
+    if fallback_env["base_profile_name"] != FALLBACK_PROFILE:
+        pytest.skip("Rotation stress runs only on {}".format(FALLBACK_PROFILE))
+    for iteration in range(STRESS_ROTATIONS):
+        role = "fallback" if iteration % 2 else "primary"
+        logger.info("Stress rotation %d/%d: %s", iteration + 1, STRESS_ROTATIONS, role)
+        verify_hitless_cak_rotation(fallback_env, role)
+
+
 def test_primary_removal_falls_back_hitlessly(
         fallback_env):
     """Peer primary removal falls back and recovers with zero ICMP/UDP loss."""
@@ -2418,6 +2432,17 @@ def test_primary_mismatch_falls_back_hitlessly(fallback_env):
         wait_for_primary_macsec_links(env)
 
 
+@pytest.mark.stress_test
+def test_peer_primary_transition_stress(fallback_env):
+    """Alternate repeated peer primary removal/mismatch in one lossless traffic window."""
+    stimuli = [
+        "removal" if iteration % 2 == 0 else "mismatch"
+        for iteration in range(STRESS_ROTATIONS)
+    ]
+    verify_peer_primary_transitions(
+        fallback_env, stimuli)
+
+
 def test_peer_primary_transition_with_periodic_rekey(
         fallback_env):
     """Cross multiple natural SAK rotations around peer loss/mismatch recovery."""
@@ -2431,6 +2456,50 @@ def test_peer_primary_transition_with_periodic_rekey(
     verify_peer_primary_transitions(
         fallback_env, ["removal", "mismatch"],
         verify_periodic=True)
+
+
+def _delay_primary_withdrawal(cycle, period, deadline, traffic_ready):
+    """Vary withdrawal timing without observing or waiting for a primary rekey."""
+    traffic_ready()
+    delay = random.Random(cycle).uniform(0, period)
+    assert time.monotonic() + delay < deadline, "Incomplete coverage: insufficient time for primary withdrawal"
+    time.sleep(delay)
+    traffic_ready()
+    assert time.monotonic() < deadline, "Incomplete coverage: primary withdrawal deadline exceeded"
+
+
+@pytest.mark.stress_test
+def test_peer_primary_rekey_overlap_stress(fallback_env):
+    """Vary the timing of peer primary withdrawal while periodic rekeys and traffic continue."""
+    env = fallback_env
+    selected = next(iter(env["links"]))
+    if not isinstance(env["links"][selected]["host"], EosHost):
+        pytest.skip("Randomized primary-drop rekey stress requires EOS")
+    duthost = env["duthost"]
+    if not get_key_server_rekey_period(env, selected, get_mka_status(duthost, selected)):
+        pytest.skip("The elected key server has periodic rekey disabled")
+
+    deadline = time.monotonic() + REKEY_COLLISION_SECONDS
+    with peer_transition_traffic(env, selected) as (pings, flows, finish_on_error):
+        previous_ping = [max(replies(ping)) for ping in pings]
+        for cycle in range(REKEY_COLLISION_ATTEMPTS):
+            stimulus = "removal" if cycle % 2 == 0 else "mismatch"
+            logger.info("Rekey stress iteration %s/%s: %s", cycle + 1, REKEY_COLLISION_ATTEMPTS, stimulus)
+            period = get_key_server_rekey_period(env, selected, get_mka_status(duthost, selected))
+            assert period > 0, "Periodic rekey stopped during stress"
+
+            def before_withdrawal(cycle=cycle, period=period):
+                _delay_primary_withdrawal(
+                    cycle, period, deadline, lambda: _assert_transition_traffic_live(pings, flows))
+
+            peer_primary_transition(
+                env, stimulus, verify_fallback_rekey=True, before_withdrawal=before_withdrawal,
+                deadline=deadline, finalize_on_error=finish_on_error)
+            assert time.monotonic() < deadline, "Incomplete coverage: rekey stress work budget exceeded"
+            current_ping = [max(replies(ping)) for ping in pings]
+            assert all(current > previous for current, previous in zip(current_ping, previous_ping)), \
+                "ICMP reception stopped during rekey stress"
+            previous_ping = current_ping
 
 
 @pytest.mark.parametrize("case", ["half_cak", "half_ckn", "duplicate_ckn", "invalid_fallback_cak"])
